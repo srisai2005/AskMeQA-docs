@@ -1,0 +1,145 @@
+import os
+import re
+import fitz
+import streamlit as st
+from openai import AzureOpenAI
+from azure.search.documents import SearchClient
+from azure.search.documents.indexes import SearchIndexClient
+from azure.search.documents.indexes.models import SearchIndex, SimpleField, SearchableField
+from azure.core.credentials import AzureKeyCredential
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+# Azure AI Search setup
+search_endpoint = os.getenv("AZURE_SEARCH_ENDPOINT")
+search_key = os.getenv("AZURE_SEARCH_KEY")
+index_name = os.getenv("AZURE_SEARCH_INDEX")
+
+# Azure OpenAI setup
+openai_client = AzureOpenAI(
+    api_key=os.getenv("AZURE_OPENAI_KEY"),
+    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
+    api_version=os.getenv("AZURE_OPENAI_API_VERSION")
+)
+
+# Create search index (now with a "source" field so we know which PDF a chunk came from)
+def create_index():
+    index_client = SearchIndexClient(
+        endpoint=search_endpoint,
+        credential=AzureKeyCredential(search_key)
+    )
+    fields = [
+        SimpleField(name="id", type="Edm.String", key=True),
+        SearchableField(name="content", type="Edm.String"),
+        SimpleField(name="source", type="Edm.String", filterable=True, facetable=True),
+    ]
+    index = SearchIndex(name=index_name, fields=fields)
+    index_client.create_or_update_index(index)
+
+if "index_created" not in st.session_state:
+    try:
+        create_index()
+        st.session_state.index_created = True
+    except Exception:
+        st.session_state.index_created = True
+
+if "indexed_sources" not in st.session_state:
+    st.session_state.indexed_sources = []
+
+
+def safe_id_prefix(filename):
+    """Turn a filename into something safe to use inside a document id."""
+    name = os.path.splitext(filename)[0]
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
+
+
+def extract_and_chunk(uploaded_file):
+    doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
+    text = ""
+    for page in doc:
+        text += page.get_text()
+    doc.close()
+    chunks = [text[i:i + 1000] for i in range(0, len(text), 1000)]
+    return chunks
+
+
+def index_pdf(uploaded_file, search_client):
+    chunks = extract_and_chunk(uploaded_file)
+    prefix = safe_id_prefix(uploaded_file.name)
+    documents = [
+        {"id": f"{prefix}_{i}", "content": chunk, "source": uploaded_file.name}
+        for i, chunk in enumerate(chunks)
+    ]
+    search_client.upload_documents(documents)
+    return len(chunks)
+
+
+# Streamlit UI
+st.title("📄 AskMyDocs")
+st.caption("Upload two PDFs. Ask anything — the answer is pulled from whichever document is most relevant.")
+
+# Step 1 - Upload two PDFs
+st.subheader("Step 1 — Upload your PDFs")
+col1, col2 = st.columns(2)
+with col1:
+    pdf_one = st.file_uploader("Choose the first PDF", type="pdf", key="pdf_one")
+with col2:
+    pdf_two = st.file_uploader("Choose the second PDF", type="pdf", key="pdf_two")
+
+search_client = SearchClient(
+    endpoint=search_endpoint,
+    index_name=index_name,
+    credential=AzureKeyCredential(search_key)
+)
+
+if pdf_one and pdf_two:
+    if st.button("Index both PDFs"):
+        with st.spinner("Indexing both documents..."):
+            count_one = index_pdf(pdf_one, search_client)
+            count_two = index_pdf(pdf_two, search_client)
+            st.session_state.indexed_sources = [pdf_one.name, pdf_two.name]
+        st.success(
+            f"✅ Indexed {count_one} chunks from **{pdf_one.name}** "
+            f"and {count_two} chunks from **{pdf_two.name}**"
+        )
+
+if st.session_state.indexed_sources:
+    st.info(f"Currently indexed: {', '.join(st.session_state.indexed_sources)}")
+
+    # Step 2 - Ask a question
+    st.subheader("Step 2 — Ask a question")
+    question = st.text_input("Type your question here...")
+
+    if st.button("Ask") and question:
+        # Search across both indexed documents; Azure Search ranks by relevance
+        results = list(search_client.search(question, top=5))
+        context = " ".join([r["content"] for r in results])
+
+        # Track which document(s) actually contributed the top results
+        sources_used = []
+        for r in results:
+            if r["source"] not in sources_used:
+                sources_used.append(r["source"])
+
+        # Ask Azure OpenAI, grounded only in the retrieved context
+        response = openai_client.chat.completions.create(
+            model=os.getenv("AZURE_OPENAI_DEPLOYMENT"),
+            messages=[
+                {"role": "system", "content": (
+                    "Answer only using the context below. If the context doesn't contain "
+                    f"the answer, say so honestly.\n\nContext:\n{context}"
+                )},
+                {"role": "user", "content": question}
+            ],
+            max_tokens=300
+        )
+
+        st.write("**Answer:**")
+        st.write(response.choices[0].message.content)
+
+        if sources_used:
+            st.caption(f"📎 Pulled from: {', '.join(sources_used)}")
+elif pdf_one or pdf_two:
+    st.warning("Please upload both PDFs, then click \"Index both PDFs\" to continue.")
