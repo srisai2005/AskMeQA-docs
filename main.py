@@ -141,20 +141,42 @@ if st.session_state.indexed_sources:
     question = st.text_input("Type your question here...")
 
     if st.button("Ask") and question:
-        # Filter to ONLY the files indexed in this session, done in Python
-        # (not via search filter=) since the shared index's "source" field
-        # may not be marked filterable and can't be changed after creation.
+        # Since these documents are small, retrieve ALL indexed chunks that
+        # belong to this session's two files directly (search_text="*"),
+        # rather than relying on relevance ranking — which can bury short
+        # documents underneath other students' larger ones in the shared index.
         current_sources = set(st.session_state.indexed_sources)
 
-        all_results = list(search_client.search(question, top=30))
-        results = [r for r in all_results if r["source"] in current_sources][:5]
-        context = " ".join([r["content"] for r in results])
+        all_chunks = list(search_client.search(search_text="*", top=1000))
+        own_chunks = [r for r in all_chunks if r["source"] in current_sources]
 
-        # Track which document(s) actually contributed the top results
-        sources_used = []
-        for r in results:
-            if r["source"] not in sources_used:
-                sources_used.append(r["source"])
+        # Simple keyword-overlap scoring per source document, so we can tell
+        # which document is actually more relevant to this specific question
+        # (rather than always blending both regardless of relevance).
+        question_words = set(re.findall(r"[a-zA-Z]+", question.lower()))
+        scores = {}
+        content_by_source = {}
+        for r in own_chunks:
+            src = r["source"]
+            content_by_source.setdefault(src, []).append(r["content"])
+            chunk_words = set(re.findall(r"[a-zA-Z]+", r["content"].lower()))
+            overlap = len(question_words & chunk_words)
+            scores[src] = scores.get(src, 0) + overlap
+
+        # Rank sources by relevance; if there's a clear winner, use just that
+        # document's content, otherwise fall back to using both.
+        ranked_sources = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+
+        if ranked_sources and ranked_sources[0][1] > 0 and (
+            len(ranked_sources) == 1 or ranked_sources[0][1] > ranked_sources[1][1]
+        ):
+            sources_used = [ranked_sources[0][0]]
+        else:
+            sources_used = list(current_sources)
+
+        context = " ".join(
+            chunk for src in sources_used for chunk in content_by_source.get(src, [])
+        )
 
         # Ask Azure OpenAI, grounded only in the retrieved context
         response = openai_client.chat.completions.create(
