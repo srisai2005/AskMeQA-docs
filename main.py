@@ -141,8 +141,15 @@ if st.session_state.indexed_sources:
     question = st.text_input("Type your question here...")
 
     if st.button("Ask") and question:
-        # Search across both indexed documents; Azure Search ranks by relevance
-        results = list(search_client.search(question, top=5))
+        # Filter search to ONLY the files indexed in this session, since the
+        # Azure Search index is shared across the cohort and may contain
+        # other students' documents too.
+        current_sources = st.session_state.indexed_sources
+        # OData filters need single quotes escaped as '' inside string literals
+        escaped_sources = [s.replace("'", "''") for s in current_sources]
+        filter_expr = " or ".join([f"source eq '{s}'" for s in escaped_sources])
+
+        results = list(search_client.search(question, top=5, filter=filter_expr))
         context = " ".join([r["content"] for r in results])
 
         # Track which document(s) actually contributed the top results
