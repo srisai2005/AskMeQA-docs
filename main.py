@@ -12,17 +12,45 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
+# Streamlit Community Cloud stores secrets in st.secrets, not OS env vars.
+# This bridges them into os.environ so the os.getenv() calls below work
+# the same way whether running on Azure App Service or Streamlit Cloud.
+try:
+    for key, value in st.secrets.items():
+        os.environ.setdefault(key, str(value))
+except Exception:
+    pass
+
 # Azure AI Search setup
 search_endpoint = os.getenv("AZURE_SEARCH_ENDPOINT")
 search_key = os.getenv("AZURE_SEARCH_KEY")
 index_name = os.getenv("AZURE_SEARCH_INDEX")
 
-# Azure OpenAI setup
-openai_client = AzureOpenAI(
-    api_key=os.getenv("AZURE_OPENAI_KEY"),
-    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-    api_version=os.getenv("AZURE_OPENAI_API_VERSION")
-)
+# Azure OpenAI setup — wrapped so a bad/missing env var shows a clear
+# in-app error instead of crashing the whole server on every boot.
+required_vars = [
+    "AZURE_SEARCH_ENDPOINT", "AZURE_SEARCH_KEY", "AZURE_SEARCH_INDEX",
+    "AZURE_OPENAI_KEY", "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_DEPLOYMENT", "AZURE_OPENAI_API_VERSION"
+]
+missing = [v for v in required_vars if not os.getenv(v)]
+
+if missing:
+    st.error(
+        "⚠️ Missing environment variable(s): " + ", ".join(missing) +
+        ". Set these in Azure App Service → Environment variables, then restart the app."
+    )
+    st.stop()
+
+try:
+    openai_client = AzureOpenAI(
+        api_key=os.getenv("AZURE_OPENAI_KEY"),
+        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
+        api_version=os.getenv("AZURE_OPENAI_API_VERSION")
+    )
+except Exception as e:
+    st.error(f"⚠️ Failed to initialize Azure OpenAI client: {e}")
+    st.stop()
 
 # Create search index (now with a "source" field so we know which PDF a chunk came from)
 def create_index():
