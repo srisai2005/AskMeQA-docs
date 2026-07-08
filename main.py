@@ -12,8 +12,17 @@ from azure.search.documents.indexes.models import SearchIndex, SimpleField, Sear
 from azure.core.credentials import AzureKeyCredential
 from dotenv import load_dotenv
 
-# Load environment variables
+# ─────────────────────────────────────────────────────────────────────────
+# Setup
+# ─────────────────────────────────────────────────────────────────────────
 load_dotenv()
+
+st.set_page_config(
+    page_title="AskMyDocs",
+    page_icon="📄",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 # Streamlit Community Cloud stores secrets in st.secrets, not OS env vars.
 # This bridges them into os.environ so the os.getenv() calls below work
@@ -24,13 +33,10 @@ try:
 except Exception:
     pass
 
-# Azure AI Search setup
 search_endpoint = os.getenv("AZURE_SEARCH_ENDPOINT")
 search_key = os.getenv("AZURE_SEARCH_KEY")
 index_name = os.getenv("AZURE_SEARCH_INDEX")
 
-# Azure OpenAI setup — wrapped so a bad/missing env var shows a clear
-# in-app error instead of crashing the whole server on every boot.
 required_vars = [
     "AZURE_SEARCH_ENDPOINT", "AZURE_SEARCH_KEY", "AZURE_SEARCH_INDEX",
     "AZURE_OPENAI_KEY", "AZURE_OPENAI_ENDPOINT",
@@ -38,10 +44,58 @@ required_vars = [
 ]
 missing = [v for v in required_vars if not os.getenv(v)]
 
+# ─────────────────────────────────────────────────────────────────────────
+# Styling
+# ─────────────────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+    .block-container { padding-top: 2rem; max-width: 900px; }
+
+    h1 { font-weight: 800; letter-spacing: -0.5px; }
+
+    .subtitle { color: #6b7280; font-size: 1.02rem; margin-top: -0.6rem; margin-bottom: 1.8rem; }
+
+    .step-header {
+        display: flex; align-items: center; gap: 0.55rem;
+        font-weight: 700; font-size: 1.05rem; margin-bottom: 0.6rem;
+    }
+    .step-badge {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 26px; height: 26px; border-radius: 50%;
+        background: #4f46e5; color: white; font-size: 0.85rem; font-weight: 700;
+        flex-shrink: 0;
+    }
+    .step-badge.done { background: #16a34a; }
+
+    .doc-chip {
+        display: inline-flex; align-items: center; gap: 0.4rem;
+        background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe;
+        padding: 0.3rem 0.75rem; border-radius: 999px;
+        font-size: 0.85rem; font-weight: 600; margin: 0.15rem 0.3rem 0.15rem 0;
+    }
+    .source-chip {
+        display: inline-flex; align-items: center; gap: 0.35rem;
+        background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0;
+        padding: 0.25rem 0.65rem; border-radius: 999px;
+        font-size: 0.8rem; font-weight: 600;
+    }
+
+    div[data-testid="stFileUploader"] { border-radius: 10px; }
+
+    .stButton > button {
+        border-radius: 8px; font-weight: 600; padding: 0.5rem 1.2rem;
+    }
+    .stButton > button[kind="primary"] { background: #4f46e5; border-color: #4f46e5; }
+    .stButton > button[kind="primary"]:hover { background: #4338ca; border-color: #4338ca; }
+
+    section[data-testid="stSidebar"] { background: #fafafa; }
+</style>
+""", unsafe_allow_html=True)
+
 if missing:
     st.error(
-        "⚠️ Missing environment variable(s): " + ", ".join(missing) +
-        ". Set these in Azure App Service → Environment variables, then restart the app."
+        "⚠️ Missing environment variable(s): **" + ", ".join(missing) +
+        "**. Set these in Azure App Service → Environment variables, then restart the app."
     )
     st.stop()
 
@@ -55,7 +109,7 @@ except Exception as e:
     st.error(f"⚠️ Failed to initialize Azure OpenAI client: {e}")
     st.stop()
 
-# Create search index (now with a "source" field so we know which PDF a chunk came from)
+
 def create_index():
     index_client = SearchIndexClient(
         endpoint=search_endpoint,
@@ -69,6 +123,7 @@ def create_index():
     index = SearchIndex(name=index_name, fields=fields)
     index_client.create_or_update_index(index)
 
+
 if "index_created" not in st.session_state:
     try:
         create_index()
@@ -78,24 +133,21 @@ if "index_created" not in st.session_state:
 
 if "indexed_sources" not in st.session_state:
     st.session_state.indexed_sources = []
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
 
 
 def safe_id_prefix(filename):
-    """Turn a filename into something safe to use inside a document id."""
     name = os.path.splitext(filename)[0]
     return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
 
 
-def extract_and_chunk(uploaded_file):
+def extract_and_chunk(uploaded_file, progress_cb=None):
     doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
     text = ""
-    for page in doc:
-        # Real text layer (fast, accurate for actual selectable text)
+    total_pages = len(doc)
+    for i, page in enumerate(doc):
         text += page.get_text()
-
-        # OCR pass too — some content (like a pasted-in abstract paragraph)
-        # can be embedded as a picture rather than real text, and would
-        # otherwise be silently skipped.
         try:
             pix = page.get_pixmap(dpi=200)
             img = Image.open(io.BytesIO(pix.tobytes("png")))
@@ -103,33 +155,24 @@ def extract_and_chunk(uploaded_file):
             text += "\n" + ocr_text
         except Exception:
             pass
+        if progress_cb:
+            progress_cb((i + 1) / max(total_pages, 1))
     doc.close()
     chunks = [text[i:i + 1000] for i in range(0, len(text), 1000)]
     return chunks
 
 
-def index_pdf(uploaded_file, search_client):
-    chunks = extract_and_chunk(uploaded_file)
+def index_pdf(uploaded_file, search_client, progress_cb=None):
+    chunks = extract_and_chunk(uploaded_file, progress_cb=progress_cb)
     prefix = safe_id_prefix(uploaded_file.name)
     documents = [
         {"id": f"{prefix}_{i}", "content": chunk, "source": uploaded_file.name}
         for i, chunk in enumerate(chunks)
     ]
-    search_client.upload_documents(documents)
+    if documents:
+        search_client.upload_documents(documents)
     return len(chunks)
 
-
-# Streamlit UI
-st.title("📄 AskMyDocs")
-st.caption("Upload two PDFs. Ask anything — the answer is pulled from whichever document is most relevant.")
-
-# Step 1 - Upload two PDFs
-st.subheader("Step 1 — Upload your PDFs")
-col1, col2 = st.columns(2)
-with col1:
-    pdf_one = st.file_uploader("Choose the first PDF", type="pdf", key="pdf_one")
-with col2:
-    pdf_two = st.file_uploader("Choose the second PDF", type="pdf", key="pdf_two")
 
 search_client = SearchClient(
     endpoint=search_endpoint,
@@ -137,79 +180,174 @@ search_client = SearchClient(
     credential=AzureKeyCredential(search_key)
 )
 
-if pdf_one and pdf_two:
-    if st.button("Index both PDFs"):
-        with st.spinner("Indexing both documents..."):
-            count_one = index_pdf(pdf_one, search_client)
-            count_two = index_pdf(pdf_two, search_client)
+# ─────────────────────────────────────────────────────────────────────────
+# Sidebar
+# ─────────────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("### 📚 Session status")
+    if st.session_state.indexed_sources:
+        st.markdown("**Indexed documents:**")
+        for name in st.session_state.indexed_sources:
+            st.markdown(f'<span class="doc-chip">📄 {name}</span>', unsafe_allow_html=True)
+        st.markdown("")
+        st.markdown(f"**{len(st.session_state.chat_history)}** question(s) asked this session")
+        st.divider()
+        if st.button("🔄 Start over", use_container_width=True):
+            st.session_state.indexed_sources = []
+            st.session_state.chat_history = []
+            st.rerun()
+    else:
+        st.caption("No documents indexed yet. Upload two PDFs to get started.")
+
+    st.divider()
+    st.caption(
+        "Answers are generated only from the content of your two uploaded PDFs "
+        "(including OCR'd text from embedded images)."
+    )
+
+# ─────────────────────────────────────────────────────────────────────────
+# Header
+# ─────────────────────────────────────────────────────────────────────────
+st.title("📄 AskMyDocs")
+st.markdown(
+    '<p class="subtitle">Upload two PDFs and ask anything — the answer is pulled from '
+    'whichever document is most relevant.</p>',
+    unsafe_allow_html=True,
+)
+
+# ─────────────────────────────────────────────────────────────────────────
+# Step 1 — Upload & index
+# ─────────────────────────────────────────────────────────────────────────
+step1_done = bool(st.session_state.indexed_sources)
+
+st.markdown(
+    f'<div class="step-header"><span class="step-badge {"done" if step1_done else ""}">'
+    f'{"✓" if step1_done else "1"}</span> Upload your PDFs</div>',
+    unsafe_allow_html=True,
+)
+
+if not step1_done:
+    col1, col2 = st.columns(2)
+    with col1:
+        pdf_one = st.file_uploader("First PDF", type="pdf", key="pdf_one")
+    with col2:
+        pdf_two = st.file_uploader("Second PDF", type="pdf", key="pdf_two")
+
+    if pdf_one and pdf_two:
+        if st.button("⚡ Index both PDFs", type="primary"):
+            progress_area = st.container()
+            with progress_area:
+                bar1_label = st.empty()
+                bar1 = st.progress(0)
+                bar1_label.markdown(f"Reading **{pdf_one.name}**…")
+                count_one = index_pdf(pdf_one, search_client, progress_cb=lambda p: bar1.progress(p))
+
+                bar2_label = st.empty()
+                bar2 = st.progress(0)
+                bar2_label.markdown(f"Reading **{pdf_two.name}**…")
+                count_two = index_pdf(pdf_two, search_client, progress_cb=lambda p: bar2.progress(p))
+
             st.session_state.indexed_sources = [pdf_one.name, pdf_two.name]
-        st.success(
-            f"✅ Indexed {count_one} chunks from **{pdf_one.name}** "
-            f"and {count_two} chunks from **{pdf_two.name}**"
-        )
+            st.success(
+                f"✅ Indexed **{count_one}** chunks from **{pdf_one.name}** "
+                f"and **{count_two}** chunks from **{pdf_two.name}**"
+            )
+            st.rerun()
+    elif pdf_one or pdf_two:
+        st.info("👆 Upload the second PDF, then click **Index both PDFs** to continue.")
+    else:
+        st.info("👆 Upload two PDFs to unlock the Q&A step below.")
+else:
+    chips = " ".join(f'<span class="doc-chip">📄 {n}</span>' for n in st.session_state.indexed_sources)
+    st.markdown(chips, unsafe_allow_html=True)
+    st.caption("Documents are indexed and ready. Use **Start over** in the sidebar to swap them out.")
 
-if st.session_state.indexed_sources:
-    st.info(f"Currently indexed: {', '.join(st.session_state.indexed_sources)}")
+st.markdown("<br>", unsafe_allow_html=True)
 
-    # Step 2 - Ask a question
-    st.subheader("Step 2 — Ask a question")
-    question = st.text_input("Type your question here...")
+# ─────────────────────────────────────────────────────────────────────────
+# Step 2 — Ask questions
+# ─────────────────────────────────────────────────────────────────────────
+st.markdown(
+    f'<div class="step-header"><span class="step-badge">2</span> Ask a question</div>',
+    unsafe_allow_html=True,
+)
 
-    if st.button("Ask") and question:
-        # Since these documents are small, retrieve ALL indexed chunks that
-        # belong to this session's two files directly (search_text="*"),
-        # rather than relying on relevance ranking — which can bury short
-        # documents underneath other students' larger ones in the shared index.
-        current_sources = set(st.session_state.indexed_sources)
+if not step1_done:
+    st.caption("This step unlocks once both PDFs are indexed above.")
+else:
+    # Replay chat history
+    for entry in st.session_state.chat_history:
+        with st.chat_message("user"):
+            st.write(entry["question"])
+        with st.chat_message("assistant"):
+            st.write(entry["answer"])
+            if entry["sources_used"]:
+                chips = " ".join(
+                    f'<span class="source-chip">📎 {s}</span>' for s in entry["sources_used"]
+                )
+                st.markdown(chips, unsafe_allow_html=True)
+            with st.expander("View retrieved context"):
+                st.text(entry["context_preview"])
 
-        all_chunks = list(search_client.search(search_text="*", top=1000))
-        own_chunks = [r for r in all_chunks if r["source"] in current_sources]
+    question = st.chat_input("Type your question here...")
 
-        # Simple keyword-overlap scoring per source document, so we can tell
-        # which document is actually more relevant to this specific question
-        # (rather than always blending both regardless of relevance).
-        question_words = set(re.findall(r"[a-zA-Z]+", question.lower()))
-        scores = {}
-        content_by_source = {}
-        for r in own_chunks:
-            src = r["source"]
-            content_by_source.setdefault(src, []).append(r["content"])
-            chunk_words = set(re.findall(r"[a-zA-Z]+", r["content"].lower()))
-            overlap = len(question_words & chunk_words)
-            scores[src] = scores.get(src, 0) + overlap
+    if question:
+        with st.chat_message("user"):
+            st.write(question)
 
-        # Rank sources by relevance; if there's a clear winner, use just that
-        # document's content, otherwise fall back to using both.
-        ranked_sources = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        with st.chat_message("assistant"):
+            with st.spinner("Searching your documents and drafting an answer..."):
+                current_sources = set(st.session_state.indexed_sources)
 
-        if ranked_sources and ranked_sources[0][1] > 0 and (
-            len(ranked_sources) == 1 or ranked_sources[0][1] > ranked_sources[1][1]
-        ):
-            sources_used = [ranked_sources[0][0]]
-        else:
-            sources_used = list(current_sources)
+                all_chunks = list(search_client.search(search_text="*", top=1000))
+                own_chunks = [r for r in all_chunks if r["source"] in current_sources]
 
-        context = " ".join(
-            chunk for src in sources_used for chunk in content_by_source.get(src, [])
-        )
+                question_words = set(re.findall(r"[a-zA-Z]+", question.lower()))
+                scores = {}
+                content_by_source = {}
+                for r in own_chunks:
+                    src = r["source"]
+                    content_by_source.setdefault(src, []).append(r["content"])
+                    chunk_words = set(re.findall(r"[a-zA-Z]+", r["content"].lower()))
+                    overlap = len(question_words & chunk_words)
+                    scores[src] = scores.get(src, 0) + overlap
 
-        # Ask Azure OpenAI, grounded only in the retrieved context
-        response = openai_client.chat.completions.create(
-            model=os.getenv("AZURE_OPENAI_DEPLOYMENT"),
-            messages=[
-                {"role": "system", "content": (
-                    "Answer only using the context below. If the context doesn't contain "
-                    f"the answer, say so honestly.\n\nContext:\n{context}"
-                )},
-                {"role": "user", "content": question}
-            ],
-            max_tokens=300
-        )
+                ranked_sources = sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
-        st.write("**Answer:**")
-        st.write(response.choices[0].message.content)
+                if ranked_sources and ranked_sources[0][1] > 0 and (
+                    len(ranked_sources) == 1 or ranked_sources[0][1] > ranked_sources[1][1]
+                ):
+                    sources_used = [ranked_sources[0][0]]
+                else:
+                    sources_used = list(current_sources)
 
-        if sources_used:
-            st.caption(f"📎 Pulled from: {', '.join(sources_used)}")
-elif pdf_one or pdf_two:
-    st.warning("Please upload both PDFs, then click \"Index both PDFs\" to continue.")
+                context = " ".join(
+                    chunk for src in sources_used for chunk in content_by_source.get(src, [])
+                )
+
+                response = openai_client.chat.completions.create(
+                    model=os.getenv("AZURE_OPENAI_DEPLOYMENT"),
+                    messages=[
+                        {"role": "system", "content": (
+                            "Answer only using the context below. If the context doesn't contain "
+                            f"the answer, say so honestly.\n\nContext:\n{context}"
+                        )},
+                        {"role": "user", "content": question}
+                    ],
+                    max_tokens=300
+                )
+                answer = response.choices[0].message.content
+
+            st.write(answer)
+            if sources_used:
+                chips = " ".join(f'<span class="source-chip">📎 {s}</span>' for s in sources_used)
+                st.markdown(chips, unsafe_allow_html=True)
+            with st.expander("View retrieved context"):
+                st.text(context[:3000] + ("…" if len(context) > 3000 else ""))
+
+        st.session_state.chat_history.append({
+            "question": question,
+            "answer": answer,
+            "sources_used": sources_used,
+            "context_preview": context[:3000] + ("…" if len(context) > 3000 else ""),
+        })
