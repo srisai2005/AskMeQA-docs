@@ -89,6 +89,7 @@ st.markdown("""
     .stButton > button[kind="primary"]:hover { background: #4338ca; border-color: #4338ca; }
 
     section[data-testid="stSidebar"] { background: #fafafa; }
+    section[data-testid="stSidebar"] * { color: #000000 !important; }
 </style>
 """, unsafe_allow_html=True)
 
