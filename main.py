@@ -1,6 +1,9 @@
 import os
 import re
+import io
 import fitz
+import pytesseract
+from PIL import Image
 import streamlit as st
 from openai import AzureOpenAI
 from azure.search.documents import SearchClient
@@ -87,7 +90,19 @@ def extract_and_chunk(uploaded_file):
     doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
     text = ""
     for page in doc:
+        # Real text layer (fast, accurate for actual selectable text)
         text += page.get_text()
+
+        # OCR pass too — some content (like a pasted-in abstract paragraph)
+        # can be embedded as a picture rather than real text, and would
+        # otherwise be silently skipped.
+        try:
+            pix = page.get_pixmap(dpi=200)
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            ocr_text = pytesseract.image_to_string(img)
+            text += "\n" + ocr_text
+        except Exception:
+            pass
     doc.close()
     chunks = [text[i:i + 1000] for i in range(0, len(text), 1000)]
     return chunks

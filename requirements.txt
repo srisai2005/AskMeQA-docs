@@ -3,3 +3,5 @@ openai
 pymupdf
 azure-search-documents
 streamlit
+pytesseract
+Pillow
